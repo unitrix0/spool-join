@@ -1,19 +1,22 @@
-"""Prusa XL spool-join post-processor for OrcaSlicer plain-text G-code.
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+#
+# [tool.orcaslicer.plugin]
+# name = "Spool Join"
+# description = "Assign unused Prusa XL tools as same-material backups at G-code export."
+# version = "1.0.0"
+# ///
+"""Prusa XL spool join for OrcaSlicer's slicing pipeline."""
 
-Shows a dialog before exporting / sending so the user can assign one
-backup tool per used tool.  Emits M864 commands that tell the Prusa XL
-firmware which tool to continue with when a spool runs out.
-"""
-
-from __future__ import annotations
-
-import argparse
-import os
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
 import re
-import sys
 import tempfile
+
+import orca
 
 
 # ---------------------------------------------------------------------------
@@ -24,78 +27,56 @@ BLOCK_BEGIN = "; --- spool-join begin ---"
 BLOCK_END = "; --- spool-join end ---"
 
 # Bare tool-select command at the start of a line: T0 … T15 (not T255 parking).
-_TOOL_CMD_RE = re.compile(r"^T(\d{1,2})(?:\s|$)")
+_TOOL_CMD_RE = re.compile(r"^[ \t]*T(0?[0-9]|1[0-5])(?=\s|;|$)", re.MULTILINE)
+_MAPPING_CMD_RE = re.compile(r"^[ \t]*(M86[34])(?=\s|;|$)", re.MULTILINE)
+_BLOCK_MARKER_RE = re.compile(
+    rf"^[ \t]*({re.escape(BLOCK_BEGIN)}|{re.escape(BLOCK_END)})[ \t]*\r?(?:\n|$)",
+    re.MULTILINE,
+)
 
 # Header comment written by OrcaSlicer / PrusaSlicer.
 _FILAMENT_TYPE_RE = re.compile(
-    r"^;\s*filament_type\s*=\s*(.+)$", re.MULTILINE,
+    r"^;[ \t]*filament_type[ \t]*=[ \t]*([^\r\n]+)", re.MULTILINE,
 )
 
 
 @dataclass
 class SliceInfo:
-    """Filament assignments and tool usage parsed from G-code and environment."""
+    """Filament assignments and tool usage for one export."""
 
     materials: dict[int, str] = field(default_factory=dict)
     used_tools: set[int] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
+    cleaned_gcode: str = field(default="", repr=False)
 
 
-def _split_values(raw: str) -> list[str]:
-    """Split a semicolon- or comma-separated value list."""
+def parse_materials(raw: str) -> dict[int, str]:
+    """Keep the original tool indices, including gaps in the filament list."""
     sep = ";" if ";" in raw else ","
-    return [s.strip() for s in raw.split(sep)]
+    return {
+        idx: material
+        for idx, value in enumerate(raw.split(sep))
+        if (material := value.strip().strip('"'))
+    }
 
 
-def parse_gcode(text: str) -> SliceInfo:
-    """Extract tool assignments and usage from plain-text G-code."""
-    info = SliceInfo()
+def parse_gcode(text: str, filament_type: str = "") -> SliceInfo:
+    """Prefer the resolved slice configuration over the G-code header."""
+    cleaned = _remove_block(text)
+    if not filament_type.strip():
+        match = _FILAMENT_TYPE_RE.search(cleaned)
+        filament_type = match.group(1) if match else ""
+    info = SliceInfo(materials=parse_materials(filament_type), cleaned_gcode=cleaned)
 
-    # --- material types (env var preferred, header comment as fallback) ---
-    env_types = os.environ.get("SLIC3R_FILAMENT_TYPE", "")
-    if env_types.strip():
-        types = _split_values(env_types)
-    else:
-        m = _FILAMENT_TYPE_RE.search(text)
-        types = _split_values(m.group(1)) if m else []
-    for idx, mat in enumerate(types):
-        if mat:
-            info.materials[idx] = mat
+    # Scan commands without allocating one Python string per G-code line.
+    info.used_tools = {int(m[1]) for m in _TOOL_CMD_RE.finditer(cleaned)}
+    external = set(_MAPPING_CMD_RE.findall(cleaned))
+    if "M864" in external:
+        info.warnings.append("Existing M864 commands found outside the Spool Join block.")
+    if "M863" in external:
+        info.warnings.append("Existing M863 tool remapping commands found.")
 
-    # --- used tools and external mapping commands ---
-    in_block = False
-    has_ext_m864 = False
-    has_ext_m863 = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped == BLOCK_BEGIN:
-            in_block = True
-            continue
-        if stripped == BLOCK_END:
-            in_block = False
-            continue
-        if in_block or stripped.startswith(";"):
-            continue
-        m = _TOOL_CMD_RE.match(stripped)
-        if m:
-            tool = int(m.group(1))
-            if tool <= 15:
-                info.used_tools.add(tool)
-        if not has_ext_m864 and stripped.startswith("M864"):
-            has_ext_m864 = True
-        if not has_ext_m863 and stripped.startswith("M863"):
-            has_ext_m863 = True
-
-    if has_ext_m864:
-        info.warnings.append(
-            "Existing M864 (spool join) commands found outside our block."
-        )
-    if has_ext_m863:
-        info.warnings.append(
-            "Existing M863 (tool remap) commands found — check for conflicts."
-        )
-
-    # Single-tool print with no explicit T command → assume T0.
+    # A print with no explicit tool command starts on T0.
     if not info.used_tools and info.materials:
         info.used_tools.add(0)
 
@@ -122,100 +103,137 @@ def compatible_backups(info: SliceInfo, source: int) -> list[int]:
 
 
 # ---------------------------------------------------------------------------
-# GTK 4 dialog
+# Preset configuration
 # ---------------------------------------------------------------------------
 
+XL_TOOLS = {str(i): i for i in range(5)}
 
-def ask_spool_join(job: str, info: SliceInfo) -> dict[int, int] | None:
-    """Show a dialog; return ``{source_tool: backup_tool}`` or *None* on cancel."""
-    import gi
 
-    gi.require_version("Gtk", "4.0")
-    from gi.repository import GLib, Gtk
+def configured_backups(config: str) -> dict[int, int]:
+    """Read the effective capability settings, including preset overrides."""
+    settings = json.loads(config)
+    rules = settings.get("backups", {}) if isinstance(settings, dict) else None
+    if not isinstance(rules, dict):
+        raise ValueError("Expected Spool Join settings with a backups object.")
 
-    loop = GLib.MainLoop()
-    result: dict[int, int] | None = None
-    combos: dict[int, Gtk.ComboBoxText] = {}
+    backups = {}
+    for key, target in rules.items():
+        if (
+            key not in XL_TOOLS
+            or type(target) is not int
+            or target not in XL_TOOLS.values()
+        ):
+            raise ValueError("Spool Join requires tool numbers from T0 to T4.")
+        source = XL_TOOLS[key]
+        if source == target:
+            raise ValueError(f"T{source} cannot back itself up.")
+        if target in backups.values():
+            raise ValueError(f"T{target} is assigned as backup more than once.")
+        backups[source] = target
+    return backups
 
-    window = Gtk.Window(title="Spool Join")
-    root = Gtk.Box(
-        orientation=Gtk.Orientation.VERTICAL,
-        spacing=12,
-        margin_top=18,
-        margin_bottom=18,
-        margin_start=18,
-        margin_end=18,
-    )
-    window.set_child(root)
-    root.append(Gtk.Label(label=job, wrap=True, max_width_chars=56))
-    root.append(
-        Gtk.Label(
-            label="Assign a backup tool per used tool (OrcaSlicer assignments).",
-            wrap=True,
-            max_width_chars=56,
-        )
-    )
 
-    if info.warnings:
-        for w in info.warnings:
-            root.append(Gtk.Label(label=f"\u26a0 {w}", wrap=True, max_width_chars=56))
+def active_backups(info: SliceInfo, backups: dict[int, int]) -> dict[int, int]:
+    """Only apply rules for tools used by this job. Never silently lose a backup."""
+    if not info.materials:
+        raise ValueError("No filament assignments found. Check the Prusa XL profile.")
+    active = {src: dst for src, dst in backups.items() if src in info.used_tools}
+    if active and info.warnings:
+        raise ValueError(" ".join(info.warnings) + " Resolve the conflict before exporting.")
+    for source, target in active.items():
+        if target in info.used_tools:
+            raise ValueError(f"Backup T{target} for T{source} is used in this print.")
+        if target not in compatible_backups(info, source):
+            raise ValueError(
+                f"T{source} ({info.materials.get(source, 'unassigned')}) and backup "
+                f"T{target} ({info.materials.get(target, 'unassigned')}) "
+                "must have the same material."
+            )
+    return active
 
-    grid = Gtk.Grid(row_spacing=8, column_spacing=12)
-    grid.attach(Gtk.Label(label="Tool", xalign=0), 0, 0, 1, 1)
-    grid.attach(Gtk.Label(label="Material", xalign=0), 1, 0, 1, 1)
-    grid.attach(Gtk.Label(label="Backup", xalign=0), 2, 0, 1, 1)
-    row = 1
-    for tool in sorted(info.used_tools):
-        mat = info.materials.get(tool, "?")
-        backups = compatible_backups(info, tool)
-        grid.attach(Gtk.Label(label=f"T{tool}", xalign=0), 0, row, 1, 1)
-        grid.attach(Gtk.Label(label=mat, xalign=0), 1, row, 1, 1)
-        combo = Gtk.ComboBoxText()
-        combo.append("none", "None")
-        for b in backups:
-            b_mat = info.materials.get(b, "?")
-            combo.append(str(b), f"T{b} ({b_mat})")
-        combo.set_active_id("none")
-        combos[tool] = combo
-        grid.attach(combo, 2, row, 1, 1)
-        row += 1
-    root.append(grid)
 
-    error_label = Gtk.Label(label="", wrap=True, max_width_chars=56)
-    root.append(error_label)
+# The settings page runs in OrcaSlicer's sandboxed configuration frame. The
+# slicing worker must never wait on a dialog owned by the main thread.
+CONFIG_UI = """<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  body { color:var(--orca-fg); background:var(--orca-bg); font:14px var(--orca-font, sans-serif); margin:16px }
+  :root[data-orca-theme="dark"] { color-scheme:dark }
+  p { line-height:1.45; margin:0 0 12px }
+  table { text-align:left; border-collapse:collapse; width:100% }
+  th, td { padding:6px; border-bottom:1px solid var(--orca-border) }
+  select, button { font:inherit; padding:5px 10px; border-radius:5px; cursor:pointer }
+  select { width:100% }
+  button { background:var(--orca-accent); color:var(--orca-accent-fg); border:0 }
+  footer { margin-top:14px; display:flex; align-items:center; gap:12px }
+  output { flex:1 }
+</style></head><body>
+<p>Choose backups for your Prusa XL. Only tools used in the print activate a rule.
+Each backup must be unused and have the same material at export.</p>
+<form>
+<table>
+<thead><tr><th>Tool</th><th>Material</th><th>Backup</th></tr></thead>
+<tbody></tbody>
+</table>
+<footer><output role="status"></output><button type="submit">Save backups</button></footer>
+</form>
+<script>
+const materials = __MATERIALS__;
+const form = document.querySelector("form");
+const statusText = form.querySelector("output");
+const tools = [0, 1, 2, 3, 4];
+const hasMaterials = Object.keys(materials).length > 0;
+const selects = tools.map(source => {
+  const row = document.querySelector("tbody").insertRow();
+  row.insertCell().textContent = "T" + source;
+  row.insertCell().textContent = materials[source] || "—";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "Backup for T" + source);
+  row.insertCell().append(select);
+  return select;
+});
 
-    actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
-    cancel_btn = Gtk.Button(label="Cancel")
-    apply_btn = Gtk.Button(label="Continue")
-    actions.append(cancel_btn)
-    actions.append(apply_btn)
-    root.append(actions)
-    window.set_default_widget(apply_btn)
+function load(config) {
+  const readOnly = window.orca.getContext?.().readOnly || false;
+  form.querySelector("button").disabled = readOnly;
+  selects.forEach((select, source) => {
+    const saved = config.backups?.[source];
+    select.disabled = readOnly;
+    select.replaceChildren(new Option("None", ""));
+    for (const target of tools) {
+      if (source === target) continue;
+      const match = materials[source] && materials[target] &&
+        materials[source].toUpperCase() === materials[target].toUpperCase();
+      if (match || saved === target || !hasMaterials) {
+        const suffix = hasMaterials && !match ? " (check material)" : "";
+        select.add(new Option("T" + target + suffix, target));
+      }
+    }
+    select.value = saved ?? "";
+  });
+  statusText.textContent = readOnly ? "This preset is read-only." :
+    hasMaterials ? "" : "Check filament assignments before export.";
+}
+if (window.orca.onConfig) window.orca.onConfig(load);
+else load(window.orca.getConfig());
 
-    def accept(_btn):
-        nonlocal result
-        mapping: dict[int, int] = {}
-        seen: set[int] = set()
-        for src, combo in combos.items():
-            active = combo.get_active_id()
-            if active is not None and active != "none":
-                backup = int(active)
-                if backup in seen:
-                    error_label.set_label(
-                        f"T{backup} is assigned as backup more than once."
-                    )
-                    return
-                seen.add(backup)
-                mapping[src] = backup
-        result = mapping
-        window.close()
-
-    apply_btn.connect("clicked", accept)
-    cancel_btn.connect("clicked", lambda _: window.close())
-    window.connect("close-request", lambda _: loop.quit())
-    window.present()
-    loop.run()
-    return result
+form.onchange = () => { statusText.textContent = "Unsaved changes"; };
+form.onsubmit = event => {
+  event.preventDefault();
+  const backups = {};
+  for (const source of tools) {
+    if (selects[source].value === "") continue;
+    const target = Number(selects[source].value);
+    if (Object.values(backups).includes(target)) {
+      statusText.textContent = "T" + target + " can only back up one tool.";
+      return;
+    }
+    backups[source] = target;
+  }
+  statusText.textContent = window.orca.onConfig ? "Saving…" : "";
+  window.orca.saveConfig({backups});
+};
+</script></body></html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -243,12 +261,20 @@ def build_spool_join_block(
     return newline.join(lines) + newline
 
 
-def rewrite_gcode(path: Path, mapping: dict[int, int]) -> None:
-    """Atomically insert or replace the spool-join block in *path*."""
+def rewrite_gcode(path: Path, backups: dict[int, int], filament_type: str = "") -> None:
+    """Validate the rules for this export before replacing the working file."""
     with path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as f:
         text = f.read()
+    if not text or text.startswith(("GCDE", "PK\x03\x04")) or "\0" in text[:4096]:
+        raise ValueError("Expected a non-empty plain-text G-code file.")
 
-    cleaned = _remove_block(text)
+    if backups:
+        info = parse_gcode(text, filament_type)
+        mapping = active_backups(info, backups)
+        cleaned = info.cleaned_gcode
+    else:
+        mapping = {}
+        cleaned = _remove_block(text)
 
     if not mapping:
         if cleaned != text:
@@ -258,42 +284,22 @@ def rewrite_gcode(path: Path, mapping: dict[int, int]) -> None:
     newline = "\r\n" if "\r\n" in text[:4096] else "\n"
     block = build_spool_join_block(mapping, newline)
 
-    pos = _find_first_tool_pos(cleaned)
-    if pos is not None:
-        result = cleaned[:pos] + block + cleaned[pos:]
-    else:
-        result = block + cleaned
-
-    _atomic_write(path, result)
+    first_tool = _TOOL_CMD_RE.search(cleaned)
+    pos = first_tool.start() if first_tool else 0
+    _atomic_write(path, cleaned[:pos] + block + cleaned[pos:])
 
 
 def _remove_block(text: str) -> str:
-    """Return *text* with our marked block removed."""
-    begin = text.find(BLOCK_BEGIN)
-    if begin == -1:
+    """Remove only a complete pair of markers on their own lines."""
+    if BLOCK_BEGIN not in text and BLOCK_END not in text:
         return text
-    end = text.find(BLOCK_END, begin)
-    if end == -1:
+    markers = list(_BLOCK_MARKER_RE.finditer(text))
+    if not markers:
         return text
-    end_of_line = text.find("\n", end)
-    if end_of_line == -1:
-        end_of_line = len(text)
-    else:
-        end_of_line += 1
-    return text[:begin] + text[end_of_line:]
-
-
-def _find_first_tool_pos(text: str) -> int | None:
-    """Return the char offset of the first non-comment T<n> line."""
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if not stripped.startswith(";"):
-            m = _TOOL_CMD_RE.match(stripped)
-            if m and int(m.group(1)) <= 15:
-                return offset
-        offset += len(line)
-    return None
+    if [m[1] for m in markers] != [BLOCK_BEGIN, BLOCK_END]:
+        raise ValueError("Incomplete or duplicate Spool Join block. Check the G-code.")
+    begin, end = markers
+    return text[:begin.start()] + text[end.end():]
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -316,46 +322,45 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# OrcaSlicer entry point
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("gcode", type=Path)
-    path = parser.parse_args().gcode
+class SpoolJoin(orca.slicing.SlicingPipelineCapabilityBase):
+    def get_name(self):
+        return "Spool Join"
 
-    try:
-        with path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as f:
-            text = f.read()
+    def get_default_config(self):
+        return {"backups": {}}
 
-        if (
-            not text
-            or text[:4] in ("GCDE", "PK\x03\x04")
-            or "\0" in text[:4096]
-        ):
-            raise ValueError("Expected a non-empty plain-text G-code file.")
+    def has_config_ui(self):
+        return True
 
-        info = parse_gcode(text)
-        if not info.materials:
-            raise ValueError(
-                "No filament assignments found.  Check that OrcaSlicer is "
-                "configured for a multi-tool Prusa XL profile."
+    def get_config_ui(self):
+        try:
+            raw = orca.host.preset_bundle().full_config_value("filament_type")
+        except RuntimeError:
+            # The global plugin settings can open before a project is ready.
+            raw = None
+        materials = json.dumps(parse_materials(raw or "")).replace("<", r"\u003c")
+        return CONFIG_UI.replace("__MATERIALS__", materials)
+
+    def execute(self, ctx):
+        if ctx.step != orca.slicing.Step.psGCodePostProcess:
+            return orca.ExecutionResult.skipped()
+
+        try:
+            backups = configured_backups(self.get_config())
+            filament_type = ctx.config_value("filament_type") or ""
+            rewrite_gcode(Path(ctx.gcode_path), backups, filament_type)
+        except (OSError, RuntimeError, ValueError) as error:
+            return orca.ExecutionResult.failure(
+                orca.PluginResult.RecoverableError, str(error)
             )
-
-        job = os.getenv("SLIC3R_PP_OUTPUT_NAME") or path.name
-        mapping = ask_spool_join(Path(job).name, info)
-        if mapping is None:
-            print("Spool Join: cancelled by user.", file=sys.stderr)
-            return 1
-
-        rewrite_gcode(path, mapping)
-
-    except (OSError, ImportError, RuntimeError, ValueError) as error:
-        print(f"Spool Join: {error}", file=sys.stderr)
-        return 1
-    return 0
+        return orca.ExecutionResult.success()
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+@orca.plugin
+class SpoolJoinPlugin(orca.base):
+    def register_capabilities(self):
+        orca.register_capability(SpoolJoin)

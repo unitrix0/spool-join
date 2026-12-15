@@ -1,35 +1,40 @@
 # Spool Join
 
-OrcaSlicer post-processing script for Prusa XL spool join.  Before
-exporting or sending G-code, a dialog shows each tool used in the
-slice and lets you pick one backup tool of the same material type.
-The script inserts `M864` commands so the printer automatically
-continues with the backup when a spool runs out.
+Spool Join is a single-file OrcaSlicer plugin for the Prusa XL. Pick one
+unused tool of the same material as a backup for each printing tool. On
+G-code export or network upload, the plugin adds the `M864` commands that
+tell the printer which tool to switch to when a spool runs out.
 
-## Enable in OrcaSlicer
+## Install and configure
 
-In **Process → Others → Post-processing scripts** (Advanced mode), add this
-line, adjusting the absolute path if you move the checkout:
+Use OrcaSlicer with Python slicing pipeline support (tested with 2.5.3).
+OrcaSlicer supplies the Python runtime. There are no external dependencies.
 
-```text
-/usr/bin/python3 /home/mr/_repos/spool-join/spool_join.py
-```
+1. If upgrading from the script, remove the old `python3 …/spool_join.py`
+   command from **Process → Others → Post-processing Scripts**. The new file
+   runs inside OrcaSlicer.
+2. Open **Plugins**. From the **Install plugin** menu, choose **Install local
+   plugin**, select [spool_join.py](spool_join.py), and enable **Spool Join**.
+3. Select a Prusa XL process preset. Turn on **Advanced** and add **Spool Join**
+   under **Process → Others → Slicing Pipeline Plugin**.
+4. Assign the filaments for the XL tools, including the backups. In
+   **Process → Others → Plugin Configuration**, open **Configure**, select
+   **Spool Join**, choose the backups and click **Save backups**. Save the
+   process preset. For a global default, use the plugin's **Config** tab
+   instead. A preset override takes precedence.
+5. Slice and export a plain-text G-code file. Check the exported file for the
+   block below. The preview shows the slice before plugin processing.
 
-Save the process preset.  OrcaSlicer supplies the temporary G-code path
-as the last argument.
+The default is **None** for every tool. Selections persist across exports.
+OrcaSlicer's [slicing pipeline](https://github.com/OrcaSlicer/OrcaSlicer/wiki/slicing)
+runs on a worker thread where an interactive prompt can freeze the app.
+Review or change backups in settings before exporting. There is no export
+dialog to confirm or cancel.
 
-The Linux Flatpak `com.orcaslicer.OrcaSlicer` 2.5.3 includes Python 3
-and GTK 4 via PyGObject.  Other installations need Python 3.10+,
-PyGObject and GTK 4.
+## Example
 
-## Verification
-
-1. Slice a multi-tool model with a Prusa XL profile.
-2. Click **Export G-code**.  A dialog lists each used tool, its material
-   (read from OrcaSlicer's filament assignments), and a backup dropdown.
-   Only unused tools with the same material type (case-insensitive) appear.
-3. Select a backup and click **Continue**.
-4. Open the exported file and look for a block like:
+With PLA assigned to T0 and T3 and only T0 printing, choose T3 as the
+backup for T0. The plugin inserts this block before the first tool selection.
 
 ```gcode
 ; --- spool-join begin ---
@@ -38,44 +43,36 @@ M864 J A1 B4 ; T0 -> T3
 ; --- spool-join end ---
 ```
 
-   `M864` uses 1-based tool numbering (T0 → 1, T1 → 2, …) as documented
-   in the [Prusa firmware command reference](https://help.prusa3d.com/article/buddy-firmware-specific-g-code-commands_633112).
+[Prusa's M864 command](https://help.prusa3d.com/article/buddy-firmware-specific-g-code-commands_633112)
+uses one-based tool numbers. The settings and comments use zero-based T0–T4.
 
-5. Clicking **Continue** with no selections leaves the file unchanged.
-   **Cancel** or closing the window aborts with a nonzero exit code.
+## Export checks
 
-For non-Bambu profiles the [post-processing hook](https://www.orcaslicer.com/wiki/print_settings/others/others_settings_post_processing_scripts)
-also runs on network **Print** / **Send**, not only on file export.
-
-## Limitations
-
-- Material types come from OrcaSlicer assignments, not the physical printer.
-  Verify that the slicer profile matches what is actually loaded.
-- PrusaLink does not yet expose per-tool material data
-  ([prusa3d/Prusa-Firmware-Buddy#4811](https://github.com/prusa3d/Prusa-Firmware-Buddy/issues/4811)),
-  so querying the printer is not supported.
-- Each used tool can have at most one backup.  The firmware supports
-  chaining, but the dialog currently offers a single selection.
-- Duplicate backup assignments (same backup for two sources) are rejected
-  by the dialog.
-- Existing `M864` or `M863` commands outside the marked block trigger a
-  warning in the dialog.
+- The settings page shows material types from the current project. Reopen
+  it after changing filaments. Verify that the physical spools match those
+  assignments. The plugin does not query the printer.
+- Each export checks the slice's `filament_type` setting, falling back to the
+  G-code header. Types must match ignoring case. Tool selection commands
+  determine usage. Comments and T255 parking are ignored. Without an explicit
+  tool selection, T0 is assumed and the block goes at the start of the file.
+- Rules for unused source tools are ignored. A backup cannot serve two tools.
+  An active rule with a missing, mismatched or already printing backup stops
+  export. Change the selection to **None** to print without that backup.
+- Existing `M863` or `M864` commands outside the marked block also stop export
+  when a rule would apply. Resolve the conflict before retrying.
+- Processing the same file again replaces the marked block atomically.
+  With no active rules, the plugin removes its own previous block and
+  otherwise leaves the file unchanged.
 
 ## Development
 
-Run tests from this directory (no display or printer needed):
+The [OrcaSlicer plugin](https://github.com/OrcaSlicer/OrcaSlicer/wiki/plugin_development)
+is contained in `spool_join.py`. Reinstall the file after editing it.
+Run the unit tests with Python 3.12 or later from this directory.
 
-```
+```sh
 python3 -B -m unittest -v
 ```
 
-The script reads filament types from the `SLIC3R_FILAMENT_TYPE`
-environment variable (semicolon-separated, set by OrcaSlicer) or falls
-back to the `; filament_type = …` comment in the G-code header.  Used
-tools are detected from `T<n>` commands, ignoring `T255` (parking) and
-comments.  When no tool command appears in a single-filament file, `T0`
-is assumed.
-
-The spool-join block is inserted before the first tool-select command
-and replaced atomically on repeat runs.  A temporary sibling file is
-written first; the original is only replaced after the write succeeds.
+The tests supply a stand-in for the embedded `orca` module and use temporary
+G-code files. No display or printer is required.
