@@ -6,7 +6,7 @@ import textwrap
 import tomllib
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 # OrcaSlicer only exposes this module inside its embedded interpreter.
@@ -14,7 +14,11 @@ orca = SimpleNamespace(
     base=object,
     plugin=Mock(side_effect=lambda cls: cls),
     register_capability=Mock(),
-    host=SimpleNamespace(preset_bundle=Mock()),
+    host=SimpleNamespace(preset_bundle=Mock(), ui=Mock()),
+    script=SimpleNamespace(ScriptPluginCapabilityBase=object),
+    LifecycleEvent=SimpleNamespace(
+        NewProject=1, ProjectOpened=2, PresetSelected=3, PresetSaved=4,
+    ),
     slicing=SimpleNamespace(
         SlicingPipelineCapabilityBase=object,
         Step=SimpleNamespace(psGCodePostProcess="post-process"),
@@ -317,14 +321,16 @@ class PluginTests(unittest.TestCase):
         return self.plugin.execute(self.ctx)
 
     def test_registration(self):
-        source = Path(spool_join.__file__).read_text()
+        source = Path(spool_join.__file__).read_text(encoding="utf-8")
         header = source.split("# /// script\n", 1)[1].split("# ///", 1)[0]
         meta = tomllib.loads("\n".join(line[2:] for line in header.splitlines()))
         self.assertEqual(meta["tool"]["orcaslicer"]["plugin"]["name"], "Spool Join")
         self.assertEqual(meta["dependencies"], [])
         orca.plugin.assert_called_once_with(spool_join.SpoolJoinPlugin)
         spool_join.SpoolJoinPlugin().register_capabilities()
-        orca.register_capability.assert_called_once_with(spool_join.SpoolJoin)
+        self.assertEqual(orca.register_capability.call_args_list, [
+            call(spool_join.SpoolJoin), call(spool_join.ShowSpoolJoinPanel),
+        ])
         self.assertEqual(self.plugin.get_name(), "Spool Join")
 
     def test_settings_page_escapes_filament_values(self):
@@ -340,6 +346,95 @@ class PluginTests(unittest.TestCase):
     def test_settings_before_project_is_ready(self):
         with patch.object(orca.host, "preset_bundle", side_effect=RuntimeError):
             self.assertIn("const materials = {};", self.plugin.get_config_ui())
+
+    def open_dock(self):
+        self.options = {
+            "slicing_pipeline_plugin": 'Other;"Spool Join"',
+            "print_plugin_config_overrides": "",
+        }
+        self.bundle = Mock()
+        self.bundle.current_process_preset.return_value = SimpleNamespace(
+            name="XL", config_value=self.options.get,
+        )
+        self.bundle.full_config_value.return_value = "PLA;PLA;PETG"
+        self.create = Mock()
+        self.enterContext(patch.object(orca.host.ui, "create_dock_panel", self.create))
+        self.enterContext(patch.object(orca.host, "preset_bundle", return_value=self.bundle))
+        self.plugin.get_config = Mock(return_value="{}")
+        self.plugin.save_config = Mock(return_value=True)
+        self.plugin.on_load()
+        self.addCleanup(self.plugin.on_unload)
+        self.panel = self.create.return_value
+        self.send = self.create.call_args.kwargs["on_message"]
+        self.send({"type": "refresh"})
+        return self.panel.post.call_args.args[0]["state"]
+
+    def test_dock_load_reopen_and_unload(self):
+        state = self.open_dock()
+        self.assertEqual(self.create.call_args.kwargs["dock"], "right")
+        self.assertIn("const dock = true", self.create.call_args.kwargs["html"])
+        self.assertEqual(state["materials"]["2"], "PETG")
+        self.assertTrue(state["enabled"])
+        self.assertFalse(state["override"])
+        script = spool_join.ShowSpoolJoinPanel()
+        self.assertEqual(script.execute()[0], "success")
+        self.panel.show.assert_called_once()
+        self.create.assert_called_once()
+        self.panel.is_open.return_value = False
+        script.execute()
+        self.assertEqual(self.create.call_count, 2)
+        self.plugin.on_unload()
+        self.assertEqual(script.execute()[0], "error")
+
+    def test_dock_changes_reach_export_and_clear(self):
+        state = self.open_dock()
+        def persist(config):
+            self.plugin.get_config.return_value = config
+            return True
+        self.plugin.save_config.side_effect = persist
+        for backups in ({"0": 1}, {}):
+            self.send({"type": "save", "previous": state, "backups": backups})
+            state = self.panel.post.call_args.args[0]["state"]
+            self.assertEqual(state["backups"], backups)
+            self.assertEqual(self.plugin.execute(self.ctx)[0], "success")
+            self.assertEqual("M864 J A1 B2" in self.path.read_text(), bool(backups))
+
+    def test_dock_tracks_process_and_rejects_stale_save(self):
+        previous = self.open_dock()
+        self.options["slicing_pipeline_plugin"] = '"Other Spool Join"'
+        self.bundle.full_config_value.return_value = "PETG;PETG"
+        self.plugin.on_lifecycle_event(orca.LifecycleEvent.PresetSelected, None)
+        state = self.panel.post.call_args.args[0]["state"]
+        self.assertFalse(state["enabled"])
+        self.assertEqual(state["materials"], {"0": "PETG", "1": "PETG"})
+        self.send({"type": "save", "previous": previous, "backups": {}})
+        self.assertIn("Refresh", self.panel.post.call_args.args[0]["error"])
+        self.plugin.save_config.assert_not_called()
+
+    def test_dock_does_not_write_through_process_override(self):
+        self.open_dock()
+        entries = [{"capability": "Spool Join", "capability_type": "slicing-pipeline",
+                    "plugin_key": "spool_join", "cap_config": {"backups": {"0": 1}}}]
+        self.plugin.get_config.return_value = json.dumps(entries[0]["cap_config"])
+        for raw in (json.dumps(entries), json.dumps(json.dumps(entries))[1:-1]):
+            self.options["print_plugin_config_overrides"] = raw
+            self.send({"type": "refresh"})
+            state = self.panel.post.call_args.args[0]["state"]
+            self.assertTrue(state["override"])
+            self.assertEqual(state["backups"], {"0": 1})
+            self.send({"type": "save", "previous": state, "backups": {}})
+            self.assertIn("Plugin Configuration", self.panel.post.call_args.args[0]["error"])
+        self.plugin.save_config.assert_not_called()
+
+    def test_dock_validation_and_failed_save(self):
+        state = self.open_dock()
+        for backups in ({"0": 0}, {"0": 1, "2": 1}, {"1": True}, None):
+            self.send({"type": "save", "previous": state, "backups": backups})
+            self.assertIn("error", self.panel.post.call_args.args[0])
+        self.plugin.save_config.assert_not_called()
+        self.plugin.save_config.return_value = False
+        self.send({"type": "save", "previous": state, "backups": {"0": 1}})
+        self.assertIn("Could not save", self.panel.post.call_args.args[0]["error"])
 
     def test_geometry_steps_do_not_need_a_file_or_config(self):
         result = self.plugin.execute(SimpleNamespace(step="posSlice"))

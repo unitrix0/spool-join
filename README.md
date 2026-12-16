@@ -7,7 +7,7 @@ tell the printer which tool to switch to when a spool runs out.
 
 ## Install and configure
 
-Use OrcaSlicer with Python slicing pipeline support (tested with 2.5.3).
+Use OrcaSlicer 2.5.4 with Python plugin support.
 OrcaSlicer supplies the Python runtime. There are no external dependencies.
 
 1. If upgrading from the script, remove the old `python3 …/spool_join.py`
@@ -15,21 +15,32 @@ OrcaSlicer supplies the Python runtime. There are no external dependencies.
    runs inside OrcaSlicer.
 2. Open **Plugins**. From the **Install plugin** menu, choose **Install local
    plugin**, select [spool_join.py](spool_join.py), and enable **Spool Join**.
+   Reinstall the file if upgrading from a version without the dock.
+   The **Spool Join** panel opens beside the 3D view in **Prepare** and **Preview**.
 3. Select a Prusa XL process preset. Turn on **Advanced** and add **Spool Join**
-   under **Process → Others → Slicing Pipeline Plugin**.
-4. Assign the filaments for the XL tools, including the backups. In
-   **Process → Others → Plugin Configuration**, open **Configure**, select
-   **Spool Join**, choose the backups and click **Save backups**. Save the
-   process preset. For a global default, use the plugin's **Config** tab
-   instead. A preset override takes precedence.
+   under **Process → Others → Slicing Pipeline Plugin**. Save the process
+   preset. Do this once per process preset. The panel shows **Inactive** when
+   the current process omits Spool Join.
+4. Assign the filaments for the XL tools, including the backups. In the dock,
+   click **Refresh** if needed, choose the backups and click **Save defaults**.
+   This updates every process that uses Spool Join without its own override.
 5. Slice and export a plain-text G-code file. Check the exported file for the
    block below. The preview shows the slice before plugin processing.
 
-The default is **None** for every tool. Selections persist across exports.
-OrcaSlicer's [slicing pipeline](https://github.com/OrcaSlicer/OrcaSlicer/wiki/slicing)
-runs on a worker thread where an interactive prompt can freeze the app.
-Review or change backups in settings before exporting. There is no export
-dialog to confirm or cancel.
+## Using the dock
+
+All tools start at **None**. Selections persist across exports. Review them
+before exporting or uploading. There is no export dialog.
+
+- Drag the [dock](https://github.com/OrcaSlicer/OrcaSlicer/wiki/host_ui)
+  to another edge or float it. If you close it, open **Plugins** and run
+  **Show Spool Join panel**.
+- The panel updates when you select a preset or open a project. **Refresh**
+  reloads the current materials and saved rules, discarding unsaved edits.
+- **Process override** means the panel shows the process's rules read-only.
+  To change or remove the override, go to **Process → Others → Plugin
+  Configuration → Configure**, select **Spool Join** and save the process
+  preset after editing. The plugin's **Config** tab still edits global defaults.
 
 ## Example
 
@@ -48,9 +59,8 @@ uses one-based tool numbers. The settings and comments use zero-based T0–T4.
 
 ## Export checks
 
-- The settings page shows material types from the current project. Reopen
-  it after changing filaments. Verify that the physical spools match those
-  assignments. The plugin does not query the printer.
+- The panel shows material types from the current project. Verify that the
+  physical spools match those assignments. The plugin does not query the printer.
 - Each export checks the slice's `filament_type` setting, falling back to the
   G-code header. Types must match ignoring case. Tool selection commands
   determine usage. Comments and T255 parking are ignored. Without an explicit

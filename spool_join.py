@@ -4,12 +4,14 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Spool Join"
-# description = "Assign unused Prusa XL tools as same-material backups at G-code export."
-# version = "1.0.0"
+# description = "Continue printing with a different tool if the first one is out of filament. It utilizes the M864 command to switch tools."
+# author = "unitrix0"
+# version = "1.1.0"
 # ///
 """Prusa XL spool join for OrcaSlicer's slicing pipeline."""
 
 from dataclasses import dataclass, field
+import csv
 import json
 import os
 from pathlib import Path
@@ -152,8 +154,25 @@ def active_backups(info: SliceInfo, backups: dict[int, int]) -> dict[int, int]:
     return active
 
 
-# The settings page runs in OrcaSlicer's sandboxed configuration frame. The
-# slicing worker must never wait on a dialog owned by the main thread.
+def has_process_override(raw: str, name: str) -> bool:
+    """Orca serializes the override array as a C-escaped preset string."""
+    if not raw:
+        return False
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError:
+        entries = json.loads(json.loads(f'"{raw}"'))
+    if not isinstance(entries, list):
+        raise ValueError("Cannot read process overrides. Check Plugin Configuration.")
+    return any(
+        isinstance(entry, dict)
+        and entry.get("capability") == name
+        and entry.get("capability_type") == "slicing-pipeline"
+        for entry in entries
+    )
+
+
+# Share one editor between the dock's message bridge and the preset config frame.
 CONFIG_UI = """<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
@@ -163,13 +182,24 @@ CONFIG_UI = """<!doctype html>
   table { text-align:left; border-collapse:collapse; width:100% }
   th, td { padding:6px; border-bottom:1px solid var(--orca-border) }
   select, button { font:inherit; padding:5px 10px; border-radius:5px; cursor:pointer }
-  select { width:100% }
+  select { width:100%; min-width:0 }
+  td { overflow-wrap:anywhere }
+  td:last-child { width:44% }
   button { background:var(--orca-accent); color:var(--orca-accent-fg); border:0 }
+  button:disabled { opacity:.55; cursor:default }
+  #refresh { background:transparent; color:inherit; border:1px solid var(--orca-border); float:right }
+  #process { display:block; overflow-wrap:anywhere; margin-bottom:6px }
+  #notice { clear:both; padding:8px; border-left:3px solid var(--orca-accent) }
   footer { margin-top:14px; display:flex; align-items:center; gap:12px }
   output { flex:1 }
 </style></head><body>
-<p>Choose backups for your Prusa XL. Only tools used in the print activate a rule.
-Each backup must be unused and have the same material at export.</p>
+<section hidden>
+<button id="refresh" type="button">Refresh</button>
+<strong id="process"></strong>
+<p id="scope"></p>
+<p id="notice" hidden></p>
+</section>
+<p>Choose an unused tool with the same material as each printing tool.</p>
 <form>
 <table>
 <thead><tr><th>Tool</th><th>Material</th><th>Backup</th></tr></thead>
@@ -178,32 +208,37 @@ Each backup must be unused and have the same material at export.</p>
 <footer><output role="status"></output><button type="submit">Save backups</button></footer>
 </form>
 <script>
+const dock = __DOCK__;
 const materials = __MATERIALS__;
 const form = document.querySelector("form");
 const statusText = form.querySelector("output");
+const save = form.querySelector("button");
 const tools = [0, 1, 2, 3, 4];
-const hasMaterials = Object.keys(materials).length > 0;
+let state = null;
+let dirty = false;
 const selects = tools.map(source => {
   const row = document.querySelector("tbody").insertRow();
   row.insertCell().textContent = "T" + source;
-  row.insertCell().textContent = materials[source] || "—";
+  row.insertCell();
   const select = document.createElement("select");
   select.setAttribute("aria-label", "Backup for T" + source);
   row.insertCell().append(select);
   return select;
 });
 
-function load(config) {
-  const readOnly = window.orca.getContext?.().readOnly || false;
-  form.querySelector("button").disabled = readOnly;
+function load(config, types, readOnly) {
+  dirty = false;
+  const hasMaterials = Object.keys(types).length > 0;
+  save.disabled = readOnly;
   selects.forEach((select, source) => {
+    select.closest("tr").cells[1].textContent = types[source] || "—";
     const saved = config.backups?.[source];
     select.disabled = readOnly;
     select.replaceChildren(new Option("None", ""));
     for (const target of tools) {
       if (source === target) continue;
-      const match = materials[source] && materials[target] &&
-        materials[source].toUpperCase() === materials[target].toUpperCase();
+      const match = types[source] && types[target] &&
+        types[source].toUpperCase() === types[target].toUpperCase();
       if (match || saved === target || !hasMaterials) {
         const suffix = hasMaterials && !match ? " (check material)" : "";
         select.add(new Option("T" + target + suffix, target));
@@ -211,15 +246,63 @@ function load(config) {
     }
     select.value = saved ?? "";
   });
-  statusText.textContent = readOnly ? "This preset is read-only." :
+  statusText.textContent = readOnly && !dock ? "This preset is read-only." :
     hasMaterials ? "" : "Check filament assignments before export.";
 }
-if (window.orca.onConfig) window.orca.onConfig(load);
-else load(window.orca.getConfig());
 
-form.onchange = () => { statusText.textContent = "Unsaved changes"; };
+if (dock) {
+  document.querySelector("section").hidden = false;
+  save.textContent = "Save defaults";
+  load({}, {}, true);
+  statusText.textContent = "Loading…";
+  const refresh = () => window.orca.postMessage({type: "refresh"});
+  document.querySelector("#refresh").onclick = refresh;
+  window.orca.onMessage(message => {
+    if (message.error) {
+      if (message.type === "save") {
+        save.disabled = false;
+        selects.forEach(select => { select.disabled = false; });
+      }
+      statusText.textContent = message.error;
+      return;
+    }
+    if (message.type === "changed" && dirty) {
+      if (JSON.stringify(state) !== JSON.stringify(message.state)) {
+        statusText.textContent = "Settings changed. Refresh to discard your edits.";
+      }
+      return;
+    }
+    state = message.state;
+    document.querySelector("#process").textContent = state.process;
+    document.querySelector("#scope").textContent = state.override ?
+      "Process override" : "Global defaults";
+    const notice = document.querySelector("#notice");
+    const hints = [];
+    if (!state.enabled) hints.push(
+      "Inactive. Add Spool Join under Process → Others → Slicing Pipeline Plugin in Advanced mode."
+    );
+    if (state.override) hints.push(
+      "This process overrides the defaults. Edit or remove its rules under Process → Others → Plugin Configuration."
+    );
+    notice.hidden = !hints.length;
+    notice.textContent = hints.join(" ");
+    load(state, state.materials, state.override);
+    if (message.type === "save") statusText.textContent = "Defaults saved";
+  });
+  refresh();
+} else {
+  const showConfig = config => load(config, materials, !!window.orca.getContext?.().readOnly);
+  if (window.orca.onConfig) window.orca.onConfig(showConfig);
+  else showConfig(window.orca.getConfig());
+}
+
+form.onchange = () => {
+  dirty = true;
+  statusText.textContent = "Unsaved changes";
+};
 form.onsubmit = event => {
   event.preventDefault();
+  if (save.disabled) return;
   const backups = {};
   for (const source of tools) {
     if (selects[source].value === "") continue;
@@ -230,8 +313,14 @@ form.onsubmit = event => {
     }
     backups[source] = target;
   }
-  statusText.textContent = window.orca.onConfig ? "Saving…" : "";
-  window.orca.saveConfig({backups});
+  statusText.textContent = dock || window.orca.onConfig ? "Saving…" : "";
+  if (dock) {
+    save.disabled = true;
+    selects.forEach(select => { select.disabled = true; });
+    window.orca.postMessage({type: "save", backups, previous: state});
+  } else {
+    window.orca.saveConfig({backups});
+  }
 };
 </script></body></html>"""
 
@@ -327,8 +416,78 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 class SpoolJoin(orca.slicing.SlicingPipelineCapabilityBase):
+    panel = None
+
     def get_name(self):
         return "Spool Join"
+
+    def on_load(self):
+        ShowSpoolJoinPanel.owner = self
+        try:
+            self.show_panel()
+        except RuntimeError as error:
+            # Keep export and the preset editor available if the dock cannot open.
+            print(f"Spool Join panel unavailable: {error}")
+
+    def on_unload(self):
+        ShowSpoolJoinPanel.owner = None
+        self.panel = None  # Orca closes plugin panels during unload.
+
+    def show_panel(self):
+        if self.panel and self.panel.is_open():
+            self.panel.show()
+            return
+        self.panel = orca.host.ui.create_dock_panel(
+            title=self.get_name(), dock="right", width=340, height=480,
+            html=CONFIG_UI.replace("__DOCK__", "true").replace("__MATERIALS__", "{}"),
+            on_message=self.on_panel_message,
+        )
+
+    def panel_state(self):
+        bundle = orca.host.preset_bundle()
+        process = bundle.current_process_preset()
+        pipeline = process.config_value("slicing_pipeline_plugin") or ""
+        names = next(csv.reader([pipeline], delimiter=";", escapechar="\\"))
+        overrides = process.config_value("print_plugin_config_overrides") or ""
+        materials = parse_materials(bundle.full_config_value("filament_type") or "")
+        backups = configured_backups(self.get_config())
+        return {
+            "process": process.name,
+            "enabled": self.get_name() in names,
+            "override": has_process_override(overrides, self.get_name()),
+            "materials": {str(k): v for k, v in materials.items()},
+            "backups": {str(k): v for k, v in backups.items()},
+        }
+
+    def on_lifecycle_event(self, event, ctx):
+        events = orca.LifecycleEvent
+        if event in (events.NewProject, events.ProjectOpened, events.PresetSelected,
+                     events.PresetSaved):
+            self.on_panel_message({"type": "changed"})
+
+    def on_panel_message(self, message):
+        if not self.panel or not self.panel.is_open() or not isinstance(message, dict):
+            return
+        action = message.get("type")
+        if action not in ("refresh", "changed", "save"):
+            return
+        try:
+            state = self.panel_state()
+            if action == "save":
+                # get_config resolves overrides, but save_config only writes globals.
+                if state["override"]:
+                    raise ValueError("Edit this process in Plugin Configuration.")
+                if state != message.get("previous"):
+                    raise ValueError("Settings changed. Refresh before saving.")
+                config = json.dumps({"backups": message.get("backups")})
+                configured_backups(config)
+                if not self.save_config(config):
+                    raise ValueError("Could not save defaults. Please retry.")
+                state = self.panel_state()
+            reply = {"type": action, "state": state}
+        except (RuntimeError, ValueError, csv.Error) as error:
+            reply = {"type": action, "error": str(error)}
+        self.panel.post(reply)
 
     def get_default_config(self):
         return {"backups": {}}
@@ -343,7 +502,7 @@ class SpoolJoin(orca.slicing.SlicingPipelineCapabilityBase):
             # The global plugin settings can open before a project is ready.
             raw = None
         materials = json.dumps(parse_materials(raw or "")).replace("<", r"\u003c")
-        return CONFIG_UI.replace("__MATERIALS__", materials)
+        return CONFIG_UI.replace("__DOCK__", "false").replace("__MATERIALS__", materials)
 
     def execute(self, ctx):
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
@@ -360,7 +519,25 @@ class SpoolJoin(orca.slicing.SlicingPipelineCapabilityBase):
         return orca.ExecutionResult.success()
 
 
+class ShowSpoolJoinPanel(orca.script.ScriptPluginCapabilityBase):
+    """Reopen the dock from Plugins → Run after the user closes it."""
+
+    owner = None
+
+    def get_name(self):
+        return "Show Spool Join panel"
+
+    def execute(self):
+        if self.owner is None:
+            return orca.ExecutionResult.failure(
+                orca.PluginResult.RecoverableError, "Enable the Spool Join capability first."
+            )
+        self.owner.show_panel()
+        return orca.ExecutionResult.success()
+
+
 @orca.plugin
 class SpoolJoinPlugin(orca.base):
     def register_capabilities(self):
         orca.register_capability(SpoolJoin)
+        orca.register_capability(ShowSpoolJoinPanel)
